@@ -19,6 +19,7 @@ mod simulate;
 use encode::Chroma;
 use geometry::{Fit, Gravity};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const USAGE: &str = "\
 ig-prep — prepare photographs for Instagram's compression
@@ -461,20 +462,60 @@ pub fn run_all(files: &[PathBuf], opts: &Opts) -> Vec<Report> {
     if files.is_empty() {
         return Vec::new();
     }
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(2) // Bound peak memory while retaining full-precision camera frames.
-        .min(files.len());
-    let chunk = files.len().div_ceil(threads);
-    let parts: Vec<Vec<Report>> = std::thread::scope(|s| {
-        let handles: Vec<_> = files
-            .chunks(chunk)
-            .map(|part| s.spawn(move || part.iter().map(|p| one(p, opts)).collect::<Vec<_>>()))
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = worker_count(cores, physical_memory_bytes(), files.len());
+    // Workers take the next file as they finish one, so a slow frame holds up
+    // only itself rather than a fixed slice of the batch behind it.
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, Report)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = files.get(index) else { break };
+                        mine.push((index, one(path, opts)));
+                    }
+                    mine
+                })
+            })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
     });
-    parts.into_iter().flatten().collect()
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, report)| report).collect()
+}
+
+/// Peak resident memory of one frame in flight, rounded up. Measured
+/// 2026-12-07 on an M3 Max with one file per run: 1.75 GiB for a 40 MP
+/// Fujifilm HIF, 1.58 GiB for a 40 MP JPEG.
+const FRAME_PEAK_BYTES: u64 = 2 << 30;
+
+/// Workers for a batch: one per core, no more frames in flight than half of
+/// physical memory holds, and at least one. Unknown memory keeps the two
+/// workers this ran with before it measured anything.
+fn worker_count(cores: usize, memory_bytes: Option<u64>, files: usize) -> usize {
+    let by_memory = match memory_bytes {
+        Some(bytes) => usize::try_from(bytes / 2 / FRAME_PEAK_BYTES).unwrap_or(usize::MAX),
+        None => 2,
+    };
+    cores.min(by_memory).min(files).max(1)
+}
+
+fn physical_memory_bytes() -> Option<u64> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    std::str::from_utf8(&output.stdout)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Report files whose container transform and EXIF Orientation disagree.
@@ -950,7 +991,44 @@ pub fn expand(paths: &[PathBuf]) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_window;
+    use super::{FRAME_PEAK_BYTES, Opts, parse_window, run_all, worker_count};
+    use std::path::PathBuf;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn workers_fit_half_of_memory() {
+        // 14 cores and 36 GiB: 18 GiB holds 9 frames at 2 GiB.
+        assert_eq!(worker_count(14, Some(36 * GIB), 24), 9);
+        assert_eq!(worker_count(14, Some(16 * GIB), 24), 4);
+        assert_eq!(worker_count(14, Some(16 * GIB - 1), 24), 3);
+        assert_eq!(worker_count(8, Some(8 * GIB), 24), 2);
+        assert_eq!(worker_count(8, Some(4 * FRAME_PEAK_BYTES - 1), 24), 1);
+        assert_eq!(worker_count(8, Some(GIB), 24), 1);
+    }
+
+    #[test]
+    fn workers_never_outnumber_cores_or_files() {
+        assert_eq!(worker_count(4, Some(128 * GIB), 24), 4);
+        assert_eq!(worker_count(14, Some(128 * GIB), 3), 3);
+        assert_eq!(worker_count(14, Some(128 * GIB), 1), 1);
+    }
+
+    #[test]
+    fn unknown_memory_keeps_two_workers() {
+        assert_eq!(worker_count(14, None, 24), 2);
+        assert_eq!(worker_count(1, None, 24), 1);
+    }
+
+    #[test]
+    fn a_batch_reports_in_input_order() {
+        let files: Vec<PathBuf> = (0..40)
+            .map(|i| PathBuf::from(format!("/nonexistent/ig-prep-order-{i:02}.jpg")))
+            .collect();
+        let reports = run_all(&files, &Opts::defaults());
+        let sources: Vec<PathBuf> = reports.iter().map(|r| r.source.clone()).collect();
+        assert_eq!(sources, files);
+    }
 
     #[test]
     fn a_window_is_four_whole_numbers() {
