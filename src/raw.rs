@@ -240,8 +240,8 @@ impl Look {
         let mut px = Vec::with_capacity(img.px.len());
         for p in img.px.as_chunks::<3>().0.iter() {
             let t = terms([p[0], p[1], p[2]].map(|c| c.clamp(0.0, 1.0) as f64));
-            for c in 0..3 {
-                px.push(self.0[c].iter().zip(&t).map(|(k, v)| k * v).sum::<f64>() as f32);
+            for row in &self.0 {
+                px.push(row.iter().zip(&t).map(|(k, v)| k * v).sum::<f64>() as f32);
             }
         }
         Rgb::new(img.w, img.h, px)

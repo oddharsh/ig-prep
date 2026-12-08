@@ -1,0 +1,6 @@
+# CI installs exactly this, so a new stable release can't turn main red on
+# code nobody touched (1.100.1's needless_range_loop did, 2026-12-08).
+# Bump it in its own PR.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
