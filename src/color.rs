@@ -76,7 +76,11 @@ pub fn convert<T: Copy + Into<f32>>(
     };
     let mut linear = srgb_profile();
     linear.cicp = None;
-    linear.red_trc = Some(moxcms::curve_from_gamma(1.0));
+    // An empty curve is moxcms 0.8's identity evaluator. `curve_from_gamma(1.0)`
+    // ran every sample through `pxfm::dirty_powf(x, 1.0)`, an approximate
+    // exp2(log2 x) that moved 21% of samples by up to 6e-8 and doubled the
+    // transform's cost (measured 2026-12-07, 4.2 MP: 140 ms to 68 ms).
+    linear.red_trc = Some(moxcms::ToneReprCurve::Lut(Vec::new()));
     linear.green_trc = linear.red_trc.clone();
     linear.blue_trc = linear.red_trc.clone();
     let options = TransformOptions {
@@ -154,6 +158,14 @@ mod tests {
         )
         .unwrap();
         assert!(img.px[3] > img.px[0]);
+    }
+
+    #[test]
+    fn the_linear_target_adds_no_curve_of_its_own() {
+        // A gamma-1.0 curve gave 0.033107318 here, its approximate pow
+        // drifting off the matrix result.
+        let img = convert(1, 1, &[0u8, 0, 51], 3, 255.0, &srgb_profile()).unwrap();
+        assert_eq!(img.px[2], 0.033107307);
     }
 
     #[test]
